@@ -19,3 +19,10 @@
 !include/
 !include/*.c
 !include/*.h
+
+# Test and example scripts/data
+!test/
+!test/*.sh
+!examples/
+!examples/*.sh
+!examples/*.sql
