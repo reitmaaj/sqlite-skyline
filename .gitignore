@@ -1,0 +1,21 @@
+*
+!.goosehints
+!.gitignore
+
+!.agent/
+!.agent/*.md
+!.agent/*.sql
+
+!README
+!LICENSE
+
+!Justfile
+!Makefile
+
+# Source allowlist: only C headers/sources under selected dirs
+!src/
+!src/*.c
+!src/*.h
+!include/
+!include/*.c
+!include/*.h
