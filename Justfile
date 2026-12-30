@@ -1,7 +1,7 @@
 set shell := ["sh", "-eu", "-c"]
 
 cc := "cc"
-cflags := "-std=c89 -pedantic -Wall -Wextra -Werror -fPIC"
+cflags := "-std=c89 -pedantic -Wall -Wextra -Werror -fPIC -O2"
 ldflags := "-shared"
 
 build:
@@ -14,6 +14,10 @@ smoke: build
     sh test/smoke.sh
 
 test: smoke
+
+# Independent oracle, using only Python 3 and its SQLite module.
+reference: build
+    python3 test/reference.py ./sqlite_skyline.so
 
 lint:
     {{cc}} {{cflags}} -Isrc -c src/sqlite_skyline.c -o /tmp/sqlite_skyline.o

@@ -26,3 +26,9 @@
 !examples/
 !examples/*.sh
 !examples/*.sql
+
+!README.md
+!test/*.py
+!benchmarks/
+!benchmarks/*.py
+!benchmarks/*.md

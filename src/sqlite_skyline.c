@@ -3,10 +3,14 @@ SQLITE_EXTENSION_INIT1
 
 #include "skyline_parse.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
+/* Keep the declared hidden columns for SQL compatibility. The filter
+ * accepts at most 14 criteria plus the table and ID arguments. */
 #define SKYLINE_MAX_CRITERIA 64
+#define SKYLINE_FILTER_LIMIT 14
 #define SKYLINE_ASC 1
 #define SKYLINE_DESC -1
 
@@ -33,12 +37,12 @@ struct SkylineIdKey {
 
 struct SkylineRow {
     SkylineIdKey id;
-    double metrics[SKYLINE_MAX_CRITERIA];
-    int dense_ranks[SKYLINE_MAX_CRITERIA];
-    int worst_rank;
-    int profile[SKYLINE_MAX_CRITERIA];
+    double metrics[SKYLINE_FILTER_LIMIT];
+    int profile[SKYLINE_FILTER_LIMIT];
     int layer;
-    int mark;
+    int next;
+    int child[2];
+    int height;
 };
 
 struct SkylineVTab {
@@ -58,9 +62,9 @@ struct SkylineCursor {
 
     SkylineRow *rows;
     int n_rows;
+    int capacity;
 
     int *out_idx;
-    int *out_rank;
     int n_out;
     int pos;
 };
@@ -117,11 +121,10 @@ static void skyline_free_rows(SkylineCursor *c) {
     free(c->rows);
     c->rows = 0;
     c->n_rows = 0;
+    c->capacity = 0;
 
     free(c->out_idx);
     c->out_idx = 0;
-    free(c->out_rank);
-    c->out_rank = 0;
     c->n_out = 0;
 }
 
@@ -133,16 +136,6 @@ static void skyline_reset_cursor(SkylineCursor *c) {
     skyline_free_criteria(c);
     skyline_free_rows(c);
     c->pos = 0;
-}
-
-static int skyline_id_eq(const SkylineIdKey *a, const SkylineIdKey *b) {
-    if (a->type != b->type) {
-        return 0;
-    }
-    if (a->type == SQLITE_INTEGER) {
-        return a->i == b->i;
-    }
-    return strcmp(a->s, b->s) == 0;
 }
 
 static int skyline_id_cmp(const SkylineIdKey *a, const SkylineIdKey *b) {
@@ -307,34 +300,95 @@ static int skyline_read_metrics(SkylineCursor *c, sqlite3_stmt *st, int *metric_
         if (t != SQLITE_INTEGER && t != SQLITE_FLOAT) {
             return skyline_set_err_fmt1(c->vtab, "criterion value must be INTEGER or REAL: %s", c->criteria[j].name);
         }
+        /* Normalize once so every subsequent comparison minimizes. */
         r->metrics[j] = sqlite3_column_double(st, metric_cols[j]);
-    }
-
-    return SQLITE_OK;
-}
-
-static int skyline_check_duplicate_id(SkylineCursor *c, const SkylineRow *r) {
-    int k;
-
-    for (k = 0; k < c->n_rows; ++k) {
-        if (skyline_id_eq(&c->rows[k].id, &r->id)) {
-            return skyline_set_err_literal(c->vtab, "duplicate id encountered");
+        if (c->criteria[j].direction == SKYLINE_DESC) {
+            r->metrics[j] = -r->metrics[j];
         }
     }
 
     return SQLITE_OK;
 }
 
-static int skyline_append_row(SkylineCursor *c, const SkylineRow *r) {
-    SkylineRow *grown;
+/* AVL links use row indices so growing the buffer never invalidates them.
+ * Keep duplicate detection online: stop scanning at the first invalid row. */
+static int skyline_height(const SkylineRow *rows, int i) {
+    return i < 0 ? 0 : rows[i].height;
+}
 
-    grown = (SkylineRow *)realloc(c->rows, (size_t)(c->n_rows + 1) * sizeof(SkylineRow));
-    if (!grown) {
-        return SQLITE_NOMEM;
+static void skyline_update_height(SkylineRow *rows, int i) {
+    int left;
+    int right;
+    left = skyline_height(rows, rows[i].child[0]);
+    right = skyline_height(rows, rows[i].child[1]);
+    rows[i].height = 1 + (left > right ? left : right);
+}
+
+static int skyline_promote(SkylineRow *rows, int root, int side) {
+    int pivot;
+    pivot = rows[root].child[side];
+    rows[root].child[side] = rows[pivot].child[1 - side];
+    rows[pivot].child[1 - side] = root;
+    skyline_update_height(rows, root);
+    skyline_update_height(rows, pivot);
+    return pivot;
+}
+
+static int skyline_insert_id(SkylineRow *rows, int *root, int item) {
+    int cmp;
+    int side;
+    int child;
+    int i;
+    i = *root;
+    if (i < 0) {
+        rows[item].child[0] = rows[item].child[1] = -1;
+        rows[item].height = 1;
+        *root = item;
+        return 1;
     }
-    c->rows = grown;
+    cmp = skyline_id_cmp(&rows[item].id, &rows[i].id);
+    side = cmp > 0;
+    if (cmp == 0 || !skyline_insert_id(rows, &rows[i].child[side], item)) {
+        return 0;
+    }
+    skyline_update_height(rows, i);
+    child = rows[i].child[side];
+    if (rows[child].height > skyline_height(rows, rows[i].child[1 - side]) + 1) {
+        if (skyline_height(rows, rows[child].child[1 - side]) >
+            skyline_height(rows, rows[child].child[side])) {
+            rows[i].child[side] = skyline_promote(rows, child, 1 - side);
+        }
+        *root = skyline_promote(rows, i, side);
+    }
+    return 1;
+}
+
+static int skyline_append_row(SkylineCursor *c, const SkylineRow *r, int *root) {
+    if (c->n_rows == c->capacity) {
+        int capacity;
+        SkylineRow *grown;
+        if (c->capacity == INT_MAX) {
+            return SQLITE_TOOBIG;
+        }
+        capacity = c->capacity > INT_MAX / 2 ? INT_MAX : c->capacity * 2;
+        if (capacity == 0) {
+            capacity = 32;
+        }
+        if ((size_t)capacity > (size_t)-1 / sizeof(SkylineRow)) {
+            return SQLITE_TOOBIG;
+        }
+        grown = (SkylineRow *)realloc(c->rows, (size_t)capacity * sizeof(SkylineRow));
+        if (!grown) {
+            return SQLITE_NOMEM;
+        }
+        c->rows = grown;
+        c->capacity = capacity;
+    }
     c->rows[c->n_rows] = *r;
-    c->n_rows = c->n_rows + 1;
+    if (!skyline_insert_id(c->rows, root, c->n_rows)) {
+        return skyline_set_err_literal(c->vtab, "duplicate id encountered");
+    }
+    ++c->n_rows;
     return SQLITE_OK;
 }
 
@@ -353,6 +407,7 @@ static int skyline_load_rows(SkylineCursor *c) {
     int id_col;
     int *metric_cols;
     int id_runtime_type;
+    int root;
 
     rc = skyline_prepare_scan_stmt(c, &st);
     if (rc != SQLITE_OK) {
@@ -365,6 +420,7 @@ static int skyline_load_rows(SkylineCursor *c) {
         return rc;
     }
 
+    root = -1;
     id_runtime_type = 0;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
         SkylineRow r;
@@ -381,12 +437,7 @@ static int skyline_load_rows(SkylineCursor *c) {
             return skyline_fail_load_rows(st, metric_cols, &r, rc);
         }
 
-        rc = skyline_check_duplicate_id(c, &r);
-        if (rc != SQLITE_OK) {
-            return skyline_fail_load_rows(st, metric_cols, &r, rc);
-        }
-
-        rc = skyline_append_row(c, &r);
+        rc = skyline_append_row(c, &r, &root);
         if (rc != SQLITE_OK) {
             return skyline_fail_load_rows(st, metric_cols, &r, rc);
         }
@@ -401,390 +452,217 @@ static int skyline_load_rows(SkylineCursor *c) {
     return SQLITE_OK;
 }
 
-static int skyline_better(double a, double b, int dir) {
-    if (dir == SKYLINE_ASC) {
-        return a < b;
-    }
-    return a > b;
-}
+/* Nonnegative sort keys select a single metric for dense ranking. */
+#define ORDER_VECTOR (-1)
+#define ORDER_OUTPUT (-2)
 
-static int skyline_worse(double a, double b, int dir) {
-    if (dir == SKYLINE_ASC) {
-        return a > b;
-    }
-    return a < b;
-}
-
-static int skyline_dominates(const SkylineCursor *c, int ia, int ib) {
+static int skyline_vector_cmp(const SkylineRow *a, const SkylineRow *b, int d) {
     int j;
-    int strict;
-    strict = 0;
-    for (j = 0; j < c->n_criteria; ++j) {
-        double a;
-        double b;
-        int dir;
-        a = c->rows[ia].metrics[j];
-        b = c->rows[ib].metrics[j];
-        dir = c->criteria[j].direction;
-        if (skyline_worse(a, b, dir)) {
-            return 0;
-        }
-        if (skyline_better(a, b, dir)) {
-            strict = 1;
-        }
-    }
-    return strict;
-}
-
-static void skyline_sort_skyline(SkylineCursor *c) {
-    int i;
-    int j;
-    for (i = 0; i < c->n_out; ++i) {
-        for (j = i + 1; j < c->n_out; ++j) {
-            SkylineRow *a;
-            SkylineRow *b;
-            a = &c->rows[c->out_idx[i]];
-            b = &c->rows[c->out_idx[j]];
-            if (skyline_id_cmp(&a->id, &b->id) > 0) {
-                int t;
-                t = c->out_idx[i];
-                c->out_idx[i] = c->out_idx[j];
-                c->out_idx[j] = t;
-            }
-        }
-    }
-}
-
-static void skyline_sort_layers(SkylineCursor *c) {
-    int i;
-    int j;
-    for (i = 0; i < c->n_out; ++i) {
-        for (j = i + 1; j < c->n_out; ++j) {
-            SkylineRow *a;
-            SkylineRow *b;
-            int swap;
-            a = &c->rows[c->out_idx[i]];
-            b = &c->rows[c->out_idx[j]];
-            swap = 0;
-            if (a->layer > b->layer) {
-                swap = 1;
-            } else if (a->layer == b->layer && skyline_id_cmp(&a->id, &b->id) > 0) {
-                swap = 1;
-            }
-            if (swap) {
-                int t;
-                t = c->out_idx[i];
-                c->out_idx[i] = c->out_idx[j];
-                c->out_idx[j] = t;
-            }
-        }
-    }
-}
-
-static void skyline_fill_skyline_out(SkylineCursor *c) {
-    int i;
-    int j;
-    c->n_out = 0;
-    for (i = 0; i < c->n_rows; ++i) {
-        int dominated;
-        dominated = 0;
-        for (j = 0; j < c->n_rows; ++j) {
-            if (i != j && skyline_dominates(c, j, i)) {
-                dominated = 1;
-                break;
-            }
-        }
-        if (!dominated) {
-            c->out_idx[c->n_out] = i;
-            c->n_out = c->n_out + 1;
-        }
-    }
-}
-
-static int skyline_metric_cmp(const SkylineCursor *c, int ia, int ib, int crit) {
-    double a;
-    double b;
-    int dir;
-    a = c->rows[ia].metrics[crit];
-    b = c->rows[ib].metrics[crit];
-    dir = c->criteria[crit].direction;
-    if (a < b) {
-        return dir == SKYLINE_ASC ? -1 : 1;
-    }
-    if (a > b) {
-        return dir == SKYLINE_ASC ? 1 : -1;
-    }
-    return skyline_id_cmp(&c->rows[ia].id, &c->rows[ib].id);
-}
-
-static void skyline_sort_rows_for_criterion(const SkylineCursor *c, int *idx, int n, int crit) {
-    int i;
-    int j;
-    for (i = 0; i < n; ++i) {
-        for (j = i + 1; j < n; ++j) {
-            if (skyline_metric_cmp(c, idx[i], idx[j], crit) > 0) {
-                int t;
-                t = idx[i];
-                idx[i] = idx[j];
-                idx[j] = t;
-            }
-        }
-    }
-}
-
-static int skyline_metric_equal(const SkylineCursor *c, int ia, int ib, int crit) {
-    double a;
-    double b;
-    (void)c;
-    a = c->rows[ia].metrics[crit];
-    b = c->rows[ib].metrics[crit];
-    return a == b;
-}
-
-static int skyline_compute_dense_ranks(SkylineCursor *c) {
-    int *idx;
-    int j;
-
-    idx = (int *)malloc((size_t)c->n_rows * sizeof(int));
-    if (!idx && c->n_rows > 0) {
-        return SQLITE_NOMEM;
-    }
-
-    for (j = 0; j < c->n_criteria; ++j) {
-        int i;
-        int rank;
-        for (i = 0; i < c->n_rows; ++i) {
-            idx[i] = i;
-        }
-        skyline_sort_rows_for_criterion(c, idx, c->n_rows, j);
-
-        rank = 1;
-        for (i = 0; i < c->n_rows; ++i) {
-            if (i > 0 && !skyline_metric_equal(c, idx[i], idx[i - 1], j)) {
-                rank = rank + 1;
-            }
-            c->rows[idx[i]].dense_ranks[j] = rank;
-        }
-    }
-
-    free(idx);
-    return SQLITE_OK;
-}
-
-static void skyline_build_worst_and_profile(SkylineCursor *c, int row_idx) {
-    int j;
-    int worst;
-
-    worst = 0;
-    for (j = 0; j < c->n_criteria; ++j) {
-        int r;
-        r = c->rows[row_idx].dense_ranks[j];
-        c->rows[row_idx].profile[j] = r;
-        if (r > worst) {
-            worst = r;
-        }
-    }
-    c->rows[row_idx].worst_rank = worst;
-
-    for (j = 0; j < c->n_criteria; ++j) {
-        int k;
-        for (k = j + 1; k < c->n_criteria; ++k) {
-            if (c->rows[row_idx].profile[j] < c->rows[row_idx].profile[k]) {
-                int t;
-                t = c->rows[row_idx].profile[j];
-                c->rows[row_idx].profile[j] = c->rows[row_idx].profile[k];
-                c->rows[row_idx].profile[k] = t;
-            }
-        }
-    }
-}
-
-static int skyline_cmp_minimax(const SkylineCursor *c, int ia, int ib) {
-    SkylineRow *a;
-    SkylineRow *b;
-    a = &c->rows[ia];
-    b = &c->rows[ib];
-    if (a->worst_rank < b->worst_rank) {
-        return -1;
-    }
-    if (a->worst_rank > b->worst_rank) {
-        return 1;
-    }
-    return skyline_id_cmp(&a->id, &b->id);
-}
-
-static int skyline_cmp_leximin(const SkylineCursor *c, int ia, int ib) {
-    int j;
-    SkylineRow *a;
-    SkylineRow *b;
-    a = &c->rows[ia];
-    b = &c->rows[ib];
-    for (j = 0; j < c->n_criteria; ++j) {
-        if (a->profile[j] < b->profile[j]) {
+    for (j = 0; j < d; ++j) {
+        if (a->metrics[j] < b->metrics[j]) {
             return -1;
         }
-        if (a->profile[j] > b->profile[j]) {
+        if (a->metrics[j] > b->metrics[j]) {
             return 1;
         }
     }
+    return 0;
+}
+
+static int skyline_compare(const SkylineCursor *c, int ia, int ib, int key) {
+    const SkylineRow *a;
+    const SkylineRow *b;
+    int j;
+    int count;
+    a = &c->rows[ia];
+    b = &c->rows[ib];
+    if (key >= 0) {
+        return (a->metrics[key] > b->metrics[key]) - (a->metrics[key] < b->metrics[key]);
+    }
+    if (key == ORDER_VECTOR) {
+        return skyline_vector_cmp(a, b, c->n_criteria);
+    }
+
+    if (c->vtab->mode == SKYLINE_MODE_LAYERS) {
+        if (a->layer != b->layer) {
+            return a->layer < b->layer ? -1 : 1;
+        }
+    } else if (c->vtab->mode != SKYLINE_MODE_SKYLINE) {
+        count = c->vtab->mode == SKYLINE_MODE_MINIMAX ? 1 : c->n_criteria;
+        for (j = 0; j < count; ++j) {
+            if (a->profile[j] != b->profile[j]) {
+                return a->profile[j] < b->profile[j] ? -1 : 1;
+            }
+        }
+    }
     return skyline_id_cmp(&a->id, &b->id);
 }
 
-static void skyline_sort_ranked(SkylineCursor *c, int mode) {
+/* C89 qsort has no context argument. Sort indices with cursor-local scratch. */
+static void skyline_sort(const SkylineCursor *c, int *idx, int *tmp, int n, int key) {
+    int mid;
     int i;
     int j;
-    for (i = 0; i < c->n_out; ++i) {
-        for (j = i + 1; j < c->n_out; ++j) {
-            int swap;
-            swap = 0;
-            if (mode == SKYLINE_MODE_MINIMAX) {
-                if (skyline_cmp_minimax(c, c->out_idx[i], c->out_idx[j]) > 0) {
-                    swap = 1;
-                }
-            } else {
-                if (skyline_cmp_leximin(c, c->out_idx[i], c->out_idx[j]) > 0) {
-                    swap = 1;
-                }
-            }
-            if (swap) {
-                int t;
-                t = c->out_idx[i];
-                c->out_idx[i] = c->out_idx[j];
-                c->out_idx[j] = t;
-            }
+    int k;
+    if (n < 2) {
+        return;
+    }
+    mid = n / 2;
+    skyline_sort(c, idx, tmp, mid, key);
+    skyline_sort(c, idx + mid, tmp, n - mid, key);
+    if (skyline_compare(c, idx[mid - 1], idx[mid], key) <= 0) {
+        return;
+    }
+    i = 0;
+    j = mid;
+    for (k = 0; k < n; ++k) {
+        if (j == n || (i < mid && skyline_compare(c, idx[i], idx[j], key) <= 0)) {
+            tmp[k] = idx[i++];
+        } else {
+            tmp[k] = idx[j++];
         }
     }
+    memcpy(idx, tmp, (size_t)n * sizeof(int));
 }
 
-static int skyline_compute_mode_skyline(SkylineCursor *c) {
-    skyline_fill_skyline_out(c);
-    skyline_sort_skyline(c);
-    return SQLITE_OK;
-}
-
-static int skyline_compute_layers_mark_pass(SkylineCursor *c) {
+/* Earlier distinct vectors already win on at least one criterion and
+ * cannot lose on the first. In two dimensions the most recent member
+ * of a front has its smallest second coordinate, so only check the head. */
+static int skyline_front_dominates(const SkylineCursor *c, int head, const SkylineRow *r) {
     int i;
     int j;
-    int assigned;
-
-    assigned = 0;
-    for (i = 0; i < c->n_rows; ++i) {
-        int dominated;
-        if (c->rows[i].layer != 0) {
-            continue;
-        }
-        dominated = 0;
-        for (j = 0; j < c->n_rows; ++j) {
-            if (i == j || c->rows[j].layer != 0) {
-                continue;
-            }
-            if (skyline_dominates(c, j, i)) {
-                dominated = 1;
+    if (c->n_criteria == 1) {
+        return 1;
+    }
+    if (c->n_criteria == 2) {
+        return c->rows[head].metrics[1] <= r->metrics[1];
+    }
+    for (i = head; i >= 0; i = c->rows[i].next) {
+        for (j = 1; j < c->n_criteria; ++j) {
+            if (c->rows[i].metrics[j] > r->metrics[j]) {
                 break;
             }
         }
-        if (!dominated) {
-            c->rows[i].mark = 1;
+        if (j == c->n_criteria) {
+            return 1;
         }
     }
-
-    return assigned;
+    return 0;
 }
 
-static int skyline_compute_layers_assign_pass(SkylineCursor *c, int layer, int *remaining) {
+/* Lexicographic order places every dominator before its descendants.
+ * If front k dominates r, so does every earlier front by transitivity.
+ * Find the first front that does not, keeping one link per distinct point.
+ * Only layers needs to construct fronts beyond the first. */
+static void skyline_assign_layers(SkylineCursor *c, int *heads) {
     int i;
-    int assigned;
-
-    assigned = 0;
+    int fronts;
+    int all;
+    SkylineRow *prev;
+    fronts = 0;
+    prev = 0;
+    all = c->vtab->mode == SKYLINE_MODE_LAYERS;
     for (i = 0; i < c->n_rows; ++i) {
-        if (c->rows[i].layer == 0 && c->rows[i].mark == 1) {
-            c->rows[i].layer = layer;
-            c->rows[i].mark = 0;
-            *remaining = *remaining - 1;
-            assigned = assigned + 1;
+        int idx;
+        int lo;
+        int hi;
+        SkylineRow *r;
+        idx = c->out_idx[i];
+        r = &c->rows[idx];
+        if (prev && skyline_vector_cmp(prev, r, c->n_criteria) == 0) {
+            r->layer = prev->layer;
+            continue;
+        }
+        prev = r;
+        lo = 0;
+        hi = fronts;
+        while (lo < hi) {
+            int mid;
+            mid = lo + (hi - lo) / 2;
+            if (skyline_front_dominates(c, heads[mid], r)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        r->layer = lo + 1;
+        if (all || lo == 0) {
+            if (lo == fronts) {
+                heads[fronts++] = -1;
+            }
+            r->next = heads[lo];
+            heads[lo] = idx;
         }
     }
-
-    return assigned;
 }
 
-static int skyline_compute_mode_layers(SkylineCursor *c) {
-    int i;
-    int remaining;
-    int layer;
-
-    for (i = 0; i < c->n_rows; ++i) {
-        c->rows[i].layer = 0;
-        c->rows[i].mark = 0;
-    }
-
-    remaining = c->n_rows;
-    layer = 1;
-
-    while (remaining > 0) {
-        int assigned;
-
-        (void)skyline_compute_layers_mark_pass(c);
-        assigned = skyline_compute_layers_assign_pass(c, layer, &remaining);
-        if (assigned == 0) {
-            return SQLITE_ERROR;
+/* Dense ranks include dominated rows, even though only skyline rows
+ * need a score. Minimax only needs the maximum. Leximin inserts each
+ * rank into a short descending profile (at most 14 entries). */
+static void skyline_rank(SkylineCursor *c, int *tmp) {
+    int j;
+    for (j = 0; j < c->n_criteria; ++j) {
+        int i;
+        int rank;
+        double prev;
+        rank = 0;
+        prev = 0;
+        skyline_sort(c, c->out_idx, tmp, c->n_rows, j);
+        for (i = 0; i < c->n_rows; ++i) {
+            SkylineRow *r;
+            int k;
+            r = &c->rows[c->out_idx[i]];
+            if (i == 0 || r->metrics[j] != prev) {
+                ++rank;
+                prev = r->metrics[j];
+            }
+            if (r->layer != 1) {
+                continue;
+            }
+            if (c->vtab->mode == SKYLINE_MODE_MINIMAX) {
+                if (rank > r->profile[0]) {
+                    r->profile[0] = rank;
+                }
+            } else {
+                k = j;
+                while (k > 0 && rank > r->profile[k - 1]) {
+                    r->profile[k] = r->profile[k - 1];
+                    --k;
+                }
+                r->profile[k] = rank;
+            }
         }
-        layer = layer + 1;
     }
-
-    c->n_out = c->n_rows;
-    for (i = 0; i < c->n_rows; ++i) {
-        c->out_idx[i] = i;
-    }
-    skyline_sort_layers(c);
-    return SQLITE_OK;
-}
-
-static int skyline_compute_mode_ranked(SkylineCursor *c) {
-    int rc;
-    int i;
-
-    rc = skyline_compute_dense_ranks(c);
-    if (rc != SQLITE_OK) {
-        return rc;
-    }
-
-    skyline_fill_skyline_out(c);
-
-    for (i = 0; i < c->n_out; ++i) {
-        skyline_build_worst_and_profile(c, c->out_idx[i]);
-    }
-
-    skyline_sort_ranked(c, c->vtab->mode);
-
-    c->out_rank = (int *)malloc((size_t)c->n_out * sizeof(int));
-    if (!c->out_rank && c->n_out > 0) {
-        return SQLITE_NOMEM;
-    }
-    for (i = 0; i < c->n_out; ++i) {
-        c->out_rank[i] = i + 1;
-    }
-
-    return SQLITE_OK;
 }
 
 static int skyline_compute(SkylineCursor *c) {
+    int i;
+    int *tmp;
+    if (c->n_rows == 0) {
+        return SQLITE_OK;
+    }
     c->out_idx = (int *)malloc((size_t)c->n_rows * sizeof(int));
-    if (!c->out_idx && c->n_rows > 0) {
+    tmp = (int *)malloc((size_t)c->n_rows * sizeof(int));
+    if (!c->out_idx || !tmp) {
+        free(tmp);
         return SQLITE_NOMEM;
     }
-
-    if (c->vtab->mode == SKYLINE_MODE_SKYLINE) {
-        return skyline_compute_mode_skyline(c);
+    for (i = 0; i < c->n_rows; ++i) {
+        c->out_idx[i] = i;
     }
-    if (c->vtab->mode == SKYLINE_MODE_LAYERS) {
-        return skyline_compute_mode_layers(c);
-    }
+    skyline_sort(c, c->out_idx, tmp, c->n_rows, ORDER_VECTOR);
+    skyline_assign_layers(c, tmp);
     if (c->vtab->mode == SKYLINE_MODE_MINIMAX || c->vtab->mode == SKYLINE_MODE_LEXIMIN) {
-        return skyline_compute_mode_ranked(c);
+        skyline_rank(c, tmp);
     }
-
-    return SQLITE_ERROR;
+    for (i = 0; i < c->n_rows; ++i) {
+        if (c->vtab->mode == SKYLINE_MODE_LAYERS || c->rows[i].layer == 1) {
+            c->out_idx[c->n_out++] = i;
+        }
+    }
+    skyline_sort(c, c->out_idx, tmp, c->n_out, ORDER_OUTPUT);
+    free(tmp);
+    return SQLITE_OK;
 }
 
 static int skyCreateWithMode(sqlite3 *db, int mode, sqlite3_vtab **ppVtab) {
@@ -1060,16 +938,12 @@ static int skyClose(sqlite3_vtab_cursor *cur) {
 }
 
 static int skyline_validate_filter_arity(SkylineCursor *c, int idxNum, int argc) {
-    int max_criteria_by_argv;
-
-    max_criteria_by_argv = 14;
-
     if (idxNum <= 0 || idxNum > SKYLINE_MAX_CRITERIA) {
         return skyline_set_err_literal(c->vtab, "invalid criteria count");
     }
 
-    if (idxNum > max_criteria_by_argv) {
-        return skyline_set_err_fmti(c->vtab, "too many criteria for SQLite virtual-table argument passing (max %d)", max_criteria_by_argv);
+    if (idxNum > SKYLINE_FILTER_LIMIT) {
+        return skyline_set_err_fmti(c->vtab, "too many criteria for SQLite virtual-table argument passing (max %d)", SKYLINE_FILTER_LIMIT);
     }
 
     if (argc != idxNum + 2) {
@@ -1192,7 +1066,7 @@ static int skyColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int iCol) {
     if (c->vtab->mode == SKYLINE_MODE_LAYERS) {
         sqlite3_result_int(ctx, r->layer);
     } else if (c->vtab->mode == SKYLINE_MODE_MINIMAX || c->vtab->mode == SKYLINE_MODE_LEXIMIN) {
-        sqlite3_result_int(ctx, c->out_rank[c->pos]);
+        sqlite3_result_int(ctx, c->pos + 1);
     } else {
         sqlite3_result_null(ctx);
     }

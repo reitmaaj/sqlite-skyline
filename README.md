@@ -74,7 +74,8 @@ Semantics:
 ## v1 validation rules (strict)
 
 - Must provide at least one criterion.
-- Hard cap: 64 criteria.
+- Each call accepts up to 14 criteria. The virtual table declares 64 hidden
+  criterion columns for compatibility, but the filter rejects more than 14.
 - `id` must be non-NULL.
 - `id` type must be `INTEGER` or `TEXT`.
 - All ids in one call must share one runtime storage class.
@@ -83,6 +84,30 @@ Semantics:
 - Numeric-looking `TEXT` criteria values are rejected.
 
 Unsupported cases fail loudly with SQLite errors.
+
+## Performance
+
+The extension orders rows lexicographically in the requested directions.
+Each dominator precedes its descendants. Equal vectors share a layer and
+retain all their IDs. If a point in layer k dominates a new row, transitivity
+guarantees a dominator in every earlier layer. A binary search locates the
+first layer without one. Only `skyline_layers` builds layers beyond the first.
+
+With one or two criteria, all four functions take O(n log n) time for n
+rows and bounded ID lengths. In two dimensions the last distinct point
+added to each front has its best second coordinate, so testing that point
+suffices. With d > 2 criteria a search can scan entire fronts, but it visits
+each front at most once per point. Worst-case time reaches O(d n²) for
+the supported range of d. Storage grows linearly with rows and ID bytes.
+
+An AVL tree checks for duplicate IDs during the scan. Merge sorting row
+indices keeps each dense-rank pass and the final output sort within
+O(n log n) comparisons. Ranked methods still include dominated rows when
+computing dense ranks. Minimax tracks only the worst rank. Leximin builds
+descending profiles only for skyline rows.
+
+See the [comparison with the previous implementation](benchmarks/results.md)
+for full timings, validation and reproduction commands.
 
 ## Build and smoke test
 
@@ -98,6 +123,11 @@ Commands:
 just build
 just test
 ```
+
+For independent differential checks against a Python reference, run
+`just reference` with Python 3 and a SQLite module supporting loadable
+extensions. The shell tests expect a SQLite CLI with double-quoted
+string literals disabled for missing-column diagnostics.
 
 Extension artifact:
 
